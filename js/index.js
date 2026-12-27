@@ -647,9 +647,12 @@ const SOURCE_OPTIONS = (
     window.SOLARA_CONFIG.sources.length
 ) ? window.SOLARA_CONFIG.sources : [
     { value: "netease", label: "网易云音乐" },
+    { value: "tencent", label: "QQ音乐" },
     { value: "kuwo", label: "酷我音乐" },
-    { value: "joox", label: "JOOX音乐" },
-    { value: "bilibili", label: "哔哩哔哩" }
+    { value: "kugou", label: "酷狗音乐" },
+    { value: "migu", label: "咪咕音乐" },
+    { value: "bilibili", label: "哔哩哔哩" },
+    { value: "joox", label: "JOOX音乐" }
 ];
 
 function normalizeSource(value) {
@@ -811,6 +814,7 @@ const API = {
             if (!Array.isArray(data)) throw new Error("搜索结果格式错误");
 
             return data.map(song => ({
+                ...song,
                 id: song.id,
                 name: song.name,
                 artist: song.artist,
@@ -818,7 +822,7 @@ const API = {
                 pic_id: song.pic_id,
                 url_id: song.url_id,
                 lyric_id: song.lyric_id,
-                source: song.source,
+                source: song.source || source,
             }));
         } catch (error) {
             debugLog(`API错误: ${error.message}`);
@@ -5609,7 +5613,7 @@ function pickRandomExploreGenre() {
     return EXPLORE_RADAR_GENRES[index];
 }
 
-const EXPLORE_RADAR_SOURCES = ["netease", "kuwo"];
+const EXPLORE_RADAR_SOURCES = ["netease", "kuwo", "tencent", "kugou", "migu"];
 
 function pickRandomExploreSource() {
     if (!Array.isArray(EXPLORE_RADAR_SOURCES) || EXPLORE_RADAR_SOURCES.length === 0) {
