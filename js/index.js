@@ -890,12 +890,12 @@ const API = {
 
     getLyric: (song) => {
         const signature = API.generateSignature();
-        return `${API.baseUrl}?types=lyric&id=${song.lyric_id || song.id}&source=${song.source || "netease"}&s=${signature}`;
+        return `${API.baseUrl}?types=lyric&id=${encodeURIComponent(song.lyric_id || song.id || "")}&source=${song.source || "netease"}&songmid=${encodeURIComponent(song.songmid || "")}&hash=${encodeURIComponent(song.hash || "")}&s=${signature}`;
     },
 
     getPicUrl: (song) => {
         const signature = API.generateSignature();
-        return `${API.baseUrl}?types=pic&id=${song.pic_id}&source=${song.source || "netease"}&size=300&s=${signature}`;
+        return `${API.baseUrl}?types=pic&id=${encodeURIComponent(song.pic_id || song.img || "")}&source=${song.source || "netease"}&size=300&songmid=${encodeURIComponent(song.songmid || "")}&hash=${encodeURIComponent(song.hash || "")}&albumId=${encodeURIComponent(song.albumId || "")}&s=${signature}`;
     }
 };
 
@@ -3520,8 +3520,8 @@ function updateCurrentSongInfo(song, options = {}) {
         return Promise.resolve();
     }
 
-    // 加载封面
-    if (song.pic_id) {
+    // 加载封面（pic_id 为空时靠 songmid/hash 让代理兜底查封面）
+    if (song.pic_id || song.img || song.songmid || song.hash) {
         cancelDeferredPaletteUpdate();
         dom.albumCover.classList.add("loading");
         const picUrl = API.getPicUrl(song);
