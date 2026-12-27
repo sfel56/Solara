@@ -84,6 +84,234 @@ async function proxyKuwoAudio(targetUrl: string, request: Request): Promise<Resp
   });
 }
 
+
+/* ---------- 备用搜索/封面/歌词适配器 ----------
+ * 主上游（GD 音乐台等）失败时，按平台调用公开搜索接口，
+ * 返回与 GD 相同格式：[{id,name,artist,album,pic_id,url_id,lyric_id,source,...}]
+ * id 为洛雪取链可用的平台 ID（网易数字 id / QQ songmid / 酷我 rid /
+ * 酷狗 hash / 咪咕 contentId），并多带 songmid/hash/albumId/img 等字段透传。
+ */
+const FALLBACK_TIMEOUT_MS = 6000;
+const DESKTOP_UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0 Safari/537.36";
+const MOBILE_UA = "Mozilla/5.0 (Linux; Android 12; Pixel 6) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0 Mobile Safari/537.36";
+
+type SongItem = Record<string, unknown>;
+
+async function fetchWithTimeout(url: string, init: RequestInit = {}, timeoutMs = FALLBACK_TIMEOUT_MS): Promise<Response> {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    return await fetch(url, { ...init, signal: controller.signal });
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+async function fetchJson(url: string, init: RequestInit = {}): Promise<any> {
+  const res = await fetchWithTimeout(url, init);
+  if (!res.ok) throw new Error("HTTP " + res.status);
+  const text = await res.text();
+  return JSON.parse(text);
+}
+
+function jsonResponse(data: unknown, status = 200): Response {
+  const headers = createCorsHeaders();
+  headers.set("Content-Type", "application/json; charset=utf-8");
+  return new Response(JSON.stringify(data), { status, headers });
+}
+
+async function searchNetease(keyword: string, count: number, page: number): Promise<SongItem[]> {
+  const offset = (page - 1) * count;
+  const url = "https://interface3.music.163.com/api/cloudsearch/pc?s=" + encodeURIComponent(keyword) +
+    "&type=1&offset=" + offset + "&limit=" + count;
+  const data = await fetchJson(url, { headers: { "User-Agent": DESKTOP_UA, "Referer": "https://music.163.com/" } });
+  const songs = (data && data.result && data.result.songs) || [];
+  return songs.map((song: any) => {
+    const album = song.al || song.album || {};
+    const img = album.picUrl || "";
+    return {
+      id: song.id,
+      name: song.name,
+      artist: (song.ar || song.artists || []).map((a: any) => a.name),
+      album: album.name || "",
+      pic_id: img || album.pic_str || album.picId || "",
+      url_id: song.id,
+      lyric_id: song.id,
+      source: "netease",
+      songmid: song.id,
+      albumId: album.id || "",
+      img,
+      duration: song.dt ? Math.round(song.dt / 1000) : (song.duration ? Math.round(song.duration / 1000) : 0),
+    };
+  });
+}
+
+async function searchTencent(keyword: string, count: number, page: number): Promise<SongItem[]> {
+  const payload = {
+    comm: { ct: 24, cv: 0 },
+    req: {
+      method: "DoSearchForQQMusicDesktop",
+      module: "music.search.SearchCgiService",
+      param: { num_per_page: count, page_num: page, query: keyword, search_type: 0 },
+    },
+  };
+  const url = "https://u.y.qq.com/cgi-bin/musicu.fcg?data=" + encodeURIComponent(JSON.stringify(payload));
+  const data = await fetchJson(url, { headers: { "User-Agent": DESKTOP_UA, "Referer": "https://y.qq.com/" } });
+  const list = (data && data.req && data.req.data && data.req.data.body &&
+    data.req.data.body.song && data.req.data.body.song.list) || [];
+  return list.map((song: any) => {
+    const albumMid = (song.album && song.album.mid) || "";
+    const img = albumMid ? "https://y.gtimg.cn/music/photo_new/T002R300x300M000" + albumMid + ".jpg" : "";
+    return {
+      id: song.mid,
+      name: song.name,
+      artist: (song.singer || []).map((a: any) => a.name),
+      album: (song.album && song.album.name) || "",
+      pic_id: albumMid,
+      url_id: song.mid,
+      lyric_id: song.mid,
+      source: "tencent",
+      songmid: song.mid,
+      songId: song.id,
+      albumId: albumMid,
+      img,
+      duration: song.interval || 0,
+    };
+  });
+}
+
+async function searchKuwo(keyword: string, count: number, page: number): Promise<SongItem[]> {
+  const url = "https://search.kuwo.cn/r.s?client=kt&all=" + encodeURIComponent(keyword) +
+    "&pn=" + (page - 1) + "&rn=" + count +
+    "&ver=kwplayer_ar_9.2.2.1&vipver=1&show_copyright_off=1&newver=1&ft=music&cluster=0" +
+    "&strategy=2012&encoding=utf8&rformat=json&vermerge=1&mobi=1&issubtitle=1";
+  const data = await fetchJson(url, { headers: { "User-Agent": DESKTOP_UA, "Referer": "https://www.kuwo.cn/" } });
+  const list = (data && data.abslist) || [];
+  return list.map((song: any) => {
+    const rid = String(song.MUSICRID || "").replace(/^MUSIC_/, "") || String(song.DC_TARGETID || "");
+    const img = song.web_albumpic_short
+      ? "https://img1.kuwo.cn/star/albumcover/" + song.web_albumpic_short
+      : (song.hts_MVPIC || "");
+    return {
+      id: rid,
+      name: song.NAME || song.SONGNAME || "",
+      artist: song.ARTIST || "",
+      album: song.ALBUM || "",
+      pic_id: img,
+      url_id: rid,
+      lyric_id: rid,
+      source: "kuwo",
+      songmid: rid,
+      albumId: song.ALBUMID || "",
+      img,
+      duration: Number(song.DURATION) || 0,
+    };
+  });
+}
+
+async function searchKugou(keyword: string, count: number, page: number): Promise<SongItem[]> {
+  const url = "http://mobilecdn.kugou.com/api/v3/search/song?format=json&keyword=" +
+    encodeURIComponent(keyword) + "&page=" + page + "&pagesize=" + count + "&showtype=1";
+  const data = await fetchJson(url, { headers: { "User-Agent": MOBILE_UA } });
+  const list = (data && data.data && data.data.info) || [];
+  return list.map((song: any) => ({
+    id: song.hash,
+    name: song.songname || "",
+    artist: song.singername || "",
+    album: song.album_name || "",
+    pic_id: "",
+    url_id: song.hash,
+    lyric_id: song.hash,
+    source: "kugou",
+    songmid: song.album_audio_id || song.audio_id || "",
+    hash: song.hash,
+    albumId: song.album_id || "",
+    img: "",
+    duration: song.duration || 0,
+  }));
+}
+
+async function searchMigu(keyword: string, count: number, page: number): Promise<SongItem[]> {
+  const url = "https://jadeite.migu.cn/music_search/v2/search/searchAll?isCopyright=1&isCorrect=1&pageNo=" +
+    page + "&pageSize=" + count + "&text=" + encodeURIComponent(keyword) + "&type=2";
+  const data = await fetchJson(url, {
+    headers: { "User-Agent": MOBILE_UA, "Referer": "https://music.migu.cn/", "channel": "0140002" },
+  });
+  const list = (data && data.songResultData && data.songResultData.result) || [];
+  return list.map((song: any) => {
+    const img = (song.imgItems && song.imgItems[0] && song.imgItems[0].img) || song.img || "";
+    return {
+      id: song.contentId || song.copyrightId || "",
+      name: song.name || song.songName || "",
+      artist: (song.singers || []).map((a: any) => a.name).join("、") || song.singer || "",
+      album: (song.albums && song.albums[0] && song.albums[0].name) || song.album || "",
+      pic_id: img,
+      url_id: song.contentId || "",
+      lyric_id: song.contentId || "",
+      source: "migu",
+      songmid: song.contentId || "",
+      contentId: song.contentId || "",
+      copyrightId: song.copyrightId || "",
+      albumId: (song.albums && song.albums[0] && song.albums[0].id) || "",
+      img,
+      duration: song.duration || 0,
+    };
+  });
+}
+
+const FALLBACK_SEARCH: Record<string, (kw: string, count: number, page: number) => Promise<SongItem[]>> = {
+  netease: searchNetease,
+  tencent: searchTencent,
+  qq: searchTencent,
+  kuwo: searchKuwo,
+  kugou: searchKugou,
+  migu: searchMigu,
+  // bilibili / joox 无备用搜索，只走主上游
+};
+
+async function fallbackSearch(source: string, keyword: string, count: number, page: number): Promise<SongItem[] | null> {
+  const fn = FALLBACK_SEARCH[source];
+  if (!fn || !keyword) return null;
+  try {
+    const list = await fn(keyword, count, page);
+    return Array.isArray(list) && list.length ? list : null;
+  } catch {
+    return null;
+  }
+}
+
+function fallbackPic(source: string, id: string): string | null {
+  if (!id) return null;
+  if (/^https?:\/\//i.test(id)) return id;
+  if (source === "tencent" || source === "qq") {
+    return "https://y.gtimg.cn/music/photo_new/T002R300x300M000" + id + ".jpg";
+  }
+  return null;
+}
+
+async function fallbackLyric(source: string, id: string): Promise<string | null> {
+  try {
+    if (source === "netease") {
+      const data = await fetchJson(
+        "https://music.163.com/api/song/lyric?id=" + encodeURIComponent(id) + "&lv=1&kv=1&tv=-1",
+        { headers: { "User-Agent": DESKTOP_UA, "Referer": "https://music.163.com/" } }
+      );
+      return (data && data.lrc && data.lrc.lyric) || null;
+    }
+    if (source === "tencent" || source === "qq") {
+      const data = await fetchJson(
+        "https://c.y.qq.com/lyric/fcgi-bin/fcg_query_lyric_new.fcg?songmid=" +
+          encodeURIComponent(id) + "&format=json&nobase64=1",
+        { headers: { "User-Agent": DESKTOP_UA, "Referer": "https://y.qq.com/portal/player.html" } }
+      );
+      return (data && data.lyric) || null;
+    }
+  } catch {
+    return null;
+  }
+  return null;
+}
+
 async function proxyApiRequest(url: URL, request: Request, apiBaseUrl: string): Promise<Response> {
   const apiUrl = new URL(apiBaseUrl);
   url.searchParams.forEach((value, key) => {
@@ -97,19 +325,65 @@ async function proxyApiRequest(url: URL, request: Request, apiBaseUrl: string): 
     return new Response("Missing types", { status: 400 });
   }
 
-  const upstream = await fetch(apiUrl.toString(), {
-    headers: {
-      "User-Agent": request.headers.get("User-Agent") ?? "Mozilla/5.0",
-      "Accept": "application/json",
-    },
-  });
+  const types = apiUrl.searchParams.get("types") || "";
+  const source = (apiUrl.searchParams.get("source") || "netease").toLowerCase();
 
+  let upstream: Response | null = null;
+  let upstreamText = "";
+  try {
+    upstream = await fetchWithTimeout(apiUrl.toString(), {
+      headers: {
+        "User-Agent": request.headers.get("User-Agent") ?? "Mozilla/5.0",
+        "Accept": "application/json",
+      },
+    });
+    upstreamText = await upstream.text();
+  } catch {
+    upstream = null;
+  }
+
+  const upstreamOk = !!upstream && upstream.ok;
+  let upstreamJson: any = null;
+  if (upstreamText) {
+    try { upstreamJson = JSON.parse(upstreamText); } catch { upstreamJson = null; }
+  }
+
+  // 搜索：主上游失败/非数组/空数组时走备用搜索适配器
+  if (types === "search") {
+    if (upstreamOk && Array.isArray(upstreamJson) && upstreamJson.length) {
+      return jsonResponse(upstreamJson);
+    }
+    const keyword = apiUrl.searchParams.get("name") || "";
+    const count = Math.max(1, Math.min(50, Number(apiUrl.searchParams.get("count")) || 20));
+    const page = Math.max(1, Number(apiUrl.searchParams.get("pages")) || 1);
+    const fallback = await fallbackSearch(source, keyword, count, page);
+    if (fallback) return jsonResponse(fallback);
+    if (upstreamOk && Array.isArray(upstreamJson)) return jsonResponse(upstreamJson);
+    return jsonResponse([]);
+  }
+
+  // 封面：主上游无 url 时用直链拼接备用
+  if (types === "pic") {
+    if (upstreamOk && upstreamJson && upstreamJson.url) return jsonResponse(upstreamJson);
+    const picUrl = fallbackPic(source, apiUrl.searchParams.get("id") || "");
+    if (picUrl) return jsonResponse({ url: picUrl });
+  }
+
+  // 歌词：主上游无 lyric 时走网易/QQ 备用
+  if (types === "lyric") {
+    if (upstreamOk && upstreamJson && upstreamJson.lyric) return jsonResponse(upstreamJson);
+    const lyric = await fallbackLyric(source, apiUrl.searchParams.get("id") || "");
+    if (lyric) return jsonResponse({ lyric });
+  }
+
+  if (!upstream) {
+    return jsonResponse({ error: "upstream unavailable" }, 502);
+  }
   const headers = createCorsHeaders(upstream.headers);
   if (!headers.has("Content-Type")) {
     headers.set("Content-Type", "application/json; charset=utf-8");
   }
-
-  return new Response(upstream.body, {
+  return new Response(upstreamText, {
     status: upstream.status,
     statusText: upstream.statusText,
     headers,
