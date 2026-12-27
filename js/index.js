@@ -640,7 +640,12 @@ function buildAudioProxyUrl(url) {
     }
 }
 
-const SOURCE_OPTIONS = [
+// 优先读 api/config.js 的 window.SOLARA_CONFIG，缺失时回退默认值
+const SOURCE_OPTIONS = (
+    window.SOLARA_CONFIG &&
+    Array.isArray(window.SOLARA_CONFIG.sources) &&
+    window.SOLARA_CONFIG.sources.length
+) ? window.SOLARA_CONFIG.sources : [
     { value: "netease", label: "网易云音乐" },
     { value: "kuwo", label: "酷我音乐" },
     { value: "joox", label: "JOOX音乐" },
@@ -761,9 +766,9 @@ const savedCurrentPlaylist = (() => {
     return playlists.includes(stored) ? stored : "playlist";
 })();
 
-// API配置 - 修复API地址和请求方式
+// API配置 - 地址优先读 api/config.js，缺失时回退 /proxy
 const API = {
-    baseUrl: "/proxy",
+    baseUrl: (window.SOLARA_CONFIG && window.SOLARA_CONFIG.apiBaseUrl) || "/proxy",
 
     generateSignature: () => {
         return Math.random().toString(36).substring(2, 15) + Math.random().toString(36).substring(2, 15);
@@ -891,6 +896,28 @@ const API = {
 };
 
 Object.freeze(API);
+
+// 取播放/下载链接：优先洛雪音源（api/lx-source.js），失败或超时回退原 API
+async function resolveSongAudioData(song, quality) {
+    const lxCfg = (window.SOLARA_CONFIG && window.SOLARA_CONFIG.lx) || {};
+    if (lxCfg.preferLx !== false && window.SolaraLx && window.SolaraLx.isEnabled()) {
+        try {
+            const lxUrl = await Promise.race([
+                window.SolaraLx.getMusicUrl(song, quality),
+                new Promise(resolve => setTimeout(() => resolve(null), 10000))
+            ]);
+            if (lxUrl) {
+                debugLog(`洛雪音源取链成功: ${lxUrl}`);
+                return { url: lxUrl };
+            }
+        } catch (error) {
+            console.warn('洛雪音源取链失败，回退原 API:', error);
+        }
+    }
+    const audioUrl = API.getSongUrl(song, quality);
+    debugLog(`获取音频URL: ${audioUrl}`);
+    return API.fetchJson(audioUrl);
+}
 
 const state = {
     onlineSongs: [],
@@ -5211,10 +5238,7 @@ async function playSong(song, options = {}) {
         updateCurrentSongInfo(song, { loadArtwork: false });
 
         const quality = state.playbackQuality || '320';
-        const audioUrl = API.getSongUrl(song, quality);
-        debugLog(`获取音频URL: ${audioUrl}`);
-
-        const audioData = await API.fetchJson(audioUrl);
+        const audioData = await resolveSongAudioData(song, quality);
 
         if (!audioData || !audioData.url) {
             throw new Error('无法获取音频播放地址');
@@ -5887,8 +5911,7 @@ async function downloadSong(song, quality = "320") {
     try {
         showNotification("正在准备下载...");
 
-        const audioUrl = API.getSongUrl(song, quality);
-        const audioData = await API.fetchJson(audioUrl);
+        const audioData = await resolveSongAudioData(song, quality);
 
         if (audioData && audioData.url) {
             const proxiedAudioUrl = buildAudioProxyUrl(audioData.url);
