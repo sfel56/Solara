@@ -1,4 +1,5 @@
-const API_BASE_URL = "https://music-api.gdstudio.xyz/api.php";
+// 上游音乐 API 地址：可在 Cloudflare Pages 环境变量 MUSIC_API_BASE_URL 覆盖，见 api/README.md
+const DEFAULT_API_BASE_URL = "https://music-api.gdstudio.xyz/api.php";
 const KUWO_HOST_PATTERN = /(^|\.)kuwo\.cn$/i;
 const SAFE_RESPONSE_HEADERS = ["content-type", "cache-control", "accept-ranges", "content-length", "content-range", "etag", "last-modified", "expires"];
 
@@ -83,8 +84,8 @@ async function proxyKuwoAudio(targetUrl: string, request: Request): Promise<Resp
   });
 }
 
-async function proxyApiRequest(url: URL, request: Request): Promise<Response> {
-  const apiUrl = new URL(API_BASE_URL);
+async function proxyApiRequest(url: URL, request: Request, apiBaseUrl: string): Promise<Response> {
+  const apiUrl = new URL(apiBaseUrl);
   url.searchParams.forEach((value, key) => {
     if (key === "target" || key === "callback") {
       return;
@@ -115,7 +116,7 @@ async function proxyApiRequest(url: URL, request: Request): Promise<Response> {
   });
 }
 
-export async function onRequest({ request }: { request: Request }): Promise<Response> {
+export async function onRequest({ request, env }: { request: Request; env?: { MUSIC_API_BASE_URL?: string } }): Promise<Response> {
   if (request.method === "OPTIONS") {
     return handleOptions();
   }
@@ -131,5 +132,5 @@ export async function onRequest({ request }: { request: Request }): Promise<Resp
     return proxyKuwoAudio(target, request);
   }
 
-  return proxyApiRequest(url, request);
+  return proxyApiRequest(url, request, env?.MUSIC_API_BASE_URL || DEFAULT_API_BASE_URL);
 }
