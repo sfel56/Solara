@@ -228,10 +228,10 @@ Cloudflare 就会自动重新部署**，一般等 1～3 分钟刷新页面即可
 | 搜索来源 value | 平台 | 洛雪代码 | 备用搜索 | 备用封面/歌词 |
 | --- | --- | --- | --- | --- |
 | `netease` | 网易云音乐 | `wy` | ✅ interface3.music.163.com | 歌词 ✅ / 封面走搜索结果直链 |
-| `tencent` | QQ音乐 | `tx` | ✅ u.y.qq.com musicu 搜索 | 封面 ✅（专辑 mid 拼接）/ 歌词 ✅ |
-| `kuwo` | 酷我音乐 | `kw` | ✅ search.kuwo.cn | 封面走搜索结果直链 |
-| `kugou` | 酷狗音乐 | `kg` | ✅ mobilecdn.kugou.com | — |
-| `migu` | 咪咕音乐 | `mg` | ✅ jadeite.migu.cn | 封面走搜索结果直链 |
+| `tencent` | QQ音乐 | `tx` | ✅ u.y.qq.com musicu 搜索（被风控时退 smartbox 并并发查单曲详情补专辑） | 封面 ✅（专辑 mid 拼接，pic_id 空时凭 songmid 兜底查）/ 歌词 ✅ |
+| `kuwo` | 酷我音乐 | `kw` | ✅ search.kuwo.cn | 封面走搜索结果直链 / 歌词 ✅（kuwo.cn getlyric） |
+| `kugou` | 酷狗音乐 | `kg` | ✅ mobilecdn.kugou.com | 封面 ✅（搜索结果 union_cover 直链，旧数据凭 albumId/hash 兜底）/ 歌词 ✅（m.kugou.com krc，失败退 lyrics.kugou.com） |
+| `migu` | 咪咕音乐 | `mg` | ✅ jadeite.migu.cn | 封面走搜索结果直链 / 歌词 ❌ 无可用公开备用 |
 | `bilibili` | 哔哩哔哩 | 无 | ❌ 只走主上游 | — |
 | `joox` | JOOX音乐 | 无 | ❌ 只走主上游 | — |
 | （未加） | 汽水音乐 | `qs` | ❌ 无公开搜索接口，故未加入来源列表；洛雪音源声明了 `qs` 也搜不到汽水歌曲 | — |
@@ -246,3 +246,5 @@ Cloudflare 就会自动重新部署**，一般等 1～3 分钟刷新页面即可
   这也是为什么推荐导入洛雪音源——主上游挂了也能听。
 - 各平台公开接口可能被风控（返回空结果），某个平台搜不到时换个来源搜同一首歌即可。
 - 备用接口超时 6 秒自动放弃，不会让页面长时间转圈。
+- 封面/歌词请求 id 为空时不再打主上游（避免 429 HTML 透传导致前端解析失败），
+  备用也失败时返回空 JSON `{url:""}` / `{lyric:""}`，前端显示占位图/无歌词。
