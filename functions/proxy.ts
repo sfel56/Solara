@@ -334,6 +334,51 @@ async function fallbackLyric(source: string, id: string): Promise<string | null>
   return null;
 }
 
+
+/* ---------- 备用取播放链接（types=url） ----------
+ * 主上游失败时：网易走外链 outer/url（仅免费歌有效，服务端校验跳转目标，
+ * 跳到 404/下载页视为失败）；酷我走 antiserver convert_url（实测 302 到 mp3）。
+ * 其他平台无可靠公开备用，返回 null 由上层报明确错误。
+ */
+async function resolveRedirectAudio(url: string, referer: string): Promise<string | null> {
+  try {
+    const res = await fetchWithTimeout(url, {
+      method: "GET",
+      redirect: "manual",
+      headers: { "User-Agent": DESKTOP_UA, "Referer": referer, "Range": "bytes=0-0" },
+    });
+    const location = res.headers.get("location") || "";
+    if (res.status >= 300 && res.status < 400 && /^https?:\/\//i.test(location) &&
+        /\.(mp3|m4a|flac|ogg|aac)(\?|$)/i.test(location)) {
+      return location.replace(/^http:\/\//i, "https://");
+    }
+    const ct = res.headers.get("content-type") || "";
+    if (res.ok && /^audio\//i.test(ct)) return url;
+    return null;
+  } catch {
+    return null;
+  }
+}
+
+async function fallbackSongUrl(source: string, id: string): Promise<string | null> {
+  if (!id) return null;
+  if (source === "netease" || source === "wy") {
+    if (!/^\d+$/.test(id)) return null;
+    return resolveRedirectAudio(
+      "https://music.163.com/song/media/outer/url?id=" + encodeURIComponent(id) + ".mp3",
+      "https://music.163.com/");
+  }
+  if (source === "kuwo" || source === "kw") {
+    const rid = id.replace(/^MUSIC_/i, "");
+    if (!/^\d+$/.test(rid)) return null;
+    return resolveRedirectAudio(
+      "https://antiserver.kuwo.cn/anti.s?format=mp3&rid=" + encodeURIComponent(rid) +
+        "&type=convert_url&response=res",
+      "https://www.kuwo.cn/");
+  }
+  return null;
+}
+
 async function proxyApiRequest(url: URL, request: Request, apiBaseUrl: string): Promise<Response> {
   const apiUrl = new URL(apiBaseUrl);
   url.searchParams.forEach((value, key) => {
@@ -389,6 +434,14 @@ async function proxyApiRequest(url: URL, request: Request, apiBaseUrl: string): 
     if (upstreamOk && upstreamJson && upstreamJson.url) return jsonResponse(upstreamJson);
     const picUrl = fallbackPic(source, apiUrl.searchParams.get("id") || "");
     if (picUrl) return jsonResponse({ url: picUrl });
+  }
+
+  // 播放链接：主上游无 url 时走网易外链/酷我 antiserver 备用
+  if (types === "url") {
+    if (upstreamOk && upstreamJson && upstreamJson.url) return jsonResponse(upstreamJson);
+    const songUrl = await fallbackSongUrl(source, apiUrl.searchParams.get("id") || "");
+    if (songUrl) return jsonResponse({ url: songUrl, source, fallback: true });
+    return jsonResponse({ error: "无法获取播放链接（主上游与备用接口均失败）", source }, 502);
   }
 
   // 歌词：主上游无 lyric 时走网易/QQ 备用
