@@ -162,9 +162,12 @@ Cloudflare 就会自动重新部署**，一般等 1～3 分钟刷新页面即可
    ```js
    sources: [
      { value: "netease", label: "网易云音乐" },
+     { value: "tencent", label: "QQ音乐" },
      { value: "kuwo", label: "酷我音乐" },
-     { value: "joox", label: "JOOX音乐" },
-     { value: "bilibili", label: "哔哩哔哩" }
+     { value: "kugou", label: "酷狗音乐" },
+     { value: "migu", label: "咪咕音乐" },
+     { value: "bilibili", label: "哔哩哔哩" },
+     { value: "joox", label: "JOOX音乐" }
    ],
    ```
 
@@ -195,3 +198,31 @@ Cloudflare 就会自动重新部署**，一般等 1～3 分钟刷新页面即可
 - 音源清单参考：https://yy.jianzhushou.top/#sources
 - 改任何配置前，先想好改哪一行；只改引号里的内容最安全。
 - 本说明与 `api/config.js` 放在一起，忘了怎么用就打开这个文件看。
+
+---
+
+## 八、备用搜索接口与平台对应表
+
+主上游（GD 音乐台）挂掉时搜索不会全挂：`functions/proxy.ts` 里内置了备用搜索适配器。
+搜索时先请求主上游，**失败 / 非 200 / 返回非数组 / 空数组**时自动切换到各平台公开搜索接口，
+返回格式与主上游一致，播放器无感知。封面、歌词也有简单备用（见下表）。
+
+| 搜索来源 value | 平台 | 洛雪代码 | 备用搜索 | 备用封面/歌词 |
+| --- | --- | --- | --- | --- |
+| `netease` | 网易云音乐 | `wy` | ✅ interface3.music.163.com | 歌词 ✅ / 封面走搜索结果直链 |
+| `tencent` | QQ音乐 | `tx` | ✅ u.y.qq.com musicu 搜索 | 封面 ✅（专辑 mid 拼接）/ 歌词 ✅ |
+| `kuwo` | 酷我音乐 | `kw` | ✅ search.kuwo.cn | 封面走搜索结果直链 |
+| `kugou` | 酷狗音乐 | `kg` | ✅ mobilecdn.kugou.com | — |
+| `migu` | 咪咕音乐 | `mg` | ✅ jadeite.migu.cn | 封面走搜索结果直链 |
+| `bilibili` | 哔哩哔哩 | 无 | ❌ 只走主上游 | — |
+| `joox` | JOOX音乐 | 无 | ❌ 只走主上游 | — |
+| （未加） | 汽水音乐 | `qs` | ❌ 无公开搜索接口，故未加入来源列表；洛雪音源声明了 `qs` 也搜不到汽水歌曲 | — |
+
+说明：
+
+- 备用搜索返回的歌曲 id 是洛雪取链能用的平台 ID（网易数字 id、QQ songmid、酷我 rid、
+  酷狗 hash、咪咕 contentId），所以主上游挂了、靠备用搜索搜到的歌，导入洛雪音源后照样能播放。
+- 播放/下载链接（types=url）和歌单（types=playlist）没有备用，仍走主上游或洛雪音源；
+  这也是为什么推荐导入洛雪音源——主上游挂了也能听。
+- 各平台公开接口可能被风控（返回空结果），某个平台搜不到时换个来源搜同一首歌即可。
+- 备用接口超时 6 秒自动放弃，不会让页面长时间转圈。

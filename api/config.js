@@ -7,9 +7,12 @@ window.SOLARA_CONFIG = {
   // 搜索来源（value 需与上游 API 的 source 参数一致）
   sources: [
     { value: "netease", label: "网易云音乐" },
+    { value: "tencent", label: "QQ音乐" },
     { value: "kuwo", label: "酷我音乐" },
-    { value: "joox", label: "JOOX音乐" },
-    { value: "bilibili", label: "哔哩哔哩" }
+    { value: "kugou", label: "酷狗音乐" },
+    { value: "migu", label: "咪咕音乐" },
+    { value: "bilibili", label: "哔哩哔哩" },
+    { value: "joox", label: "JOOX音乐" }
   ],
 
   // 洛雪（LX Music）音源适配

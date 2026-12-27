@@ -64,9 +64,9 @@
     var info = {};
     Object.keys(song).forEach(function (k) { info[k] = song[k]; }); // 原字段透传
     info.id = song.id;
-    info.songmid = song.id;
-    info.songId = song.id;
-    info.hash = song.id;
+    info.songmid = song.songmid || song.id;
+    info.songId = song.songId || song.id;
+    info.hash = song.hash || song.id;
     info.name = song.name || '';
     info.singer = artist;
     info.albumName = song.album || song.albumName || '';
