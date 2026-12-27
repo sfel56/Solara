@@ -19,6 +19,8 @@ window.SOLARA_CONFIG = {
   lx: {
     enabled: true,    // 是否启用洛雪音源功能（右下角“音源”按钮）
     preferLx: true,   // 已导入音源时，播放/下载优先用洛雪取链，失败自动回退原 API
+    autoImport: true, // 未导入过音源时，打开页面自动按 presets 顺序导入第一个能初始化成功的
+    maxTry: 8,        // 自动导入/顺序尝试播放时最多尝试的预设音源个数（单个超时 8 秒）
     // 一键导入预设（直链）。可增删；只导入你信任的音源脚本。
     presets: [
       { name: "洛雪音源 · FeiChangDao", url: "https://gh-proxy.org/raw.githubusercontent.com/pdone/lx-music-source/main/feichangdao/latest.js" },

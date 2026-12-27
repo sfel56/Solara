@@ -7,6 +7,8 @@
   'use strict';
 
   var STORAGE_KEY = 'solaraLxSource';
+  var CLEARED_KEY = 'solaraLxCleared'; // 用户手动清除后置 1，阻止自动导入立刻重导
+  var TRY_TIMEOUT_MS = 8000;           // 单个音源导入/取链超时
   var PLATFORM_MAP = {
     netease: 'wy', wy: 'wy',
     kuwo: 'kw', kw: 'kw',
@@ -32,8 +34,28 @@
     readyPromise: null,
     pending: {},         // id -> {resolve, reject, timer}
     seq: 0,
-    toggle: true         // 用户开关（持久化在 localStorage 记录里）
+    toggle: true,        // 用户开关（持久化在 localStorage 记录里）
+    cleared: false,      // 用户手动清除过（不再自动导入，直到手动导入/重新开启）
+    lastAttempt: '',     // 最近一次自动导入/顺序尝试的结果（面板显示）
+    sandboxMode: null,   // 'srcdoc' | 'blob' | 'unsupported'（探测后缓存）
+    sandboxError: '',
+    probePromise: null,
+    autoImportPromise: null,
+    queue: Promise.resolve() // getMusicUrl 串行队列，避免并发导入多个音源
   };
+
+  function maxTry() {
+    var n = Number(cfg().maxTry);
+    return (isFinite(n) && n > 0) ? Math.min(Math.floor(n), 37) : 8;
+  }
+  function autoImportEnabled() {
+    return cfg().enabled !== false && cfg().autoImport !== false && !state.cleared;
+  }
+  function presets() { return cfg().presets || []; }
+  function setLastAttempt(text) {
+    state.lastAttempt = text || '';
+    refreshStatus();
+  }
 
   function mapPlatform(source) {
     return PLATFORM_MAP[String(source || '').toLowerCase()] || null;
@@ -178,6 +200,8 @@
       }
     };
     globalThis.lx = lx;
+    // 握手信号：宿主据此判断沙箱 iframe + postMessage 是否工作（Via 等浏览器兼容检测）
+    parent.postMessage({ type: 'lx-ready' }, '*');
 
     window.addEventListener('message', function (e) {
       var msg = e.data || {};
@@ -249,18 +273,27 @@
     state.scriptUrl = url || '';
     state.info = parseScriptInfo(text);
     if (!state.info.name && name) state.info.name = name;
+    state.sandboxReady = false;
 
     var iframe = document.createElement('iframe');
     iframe.setAttribute('sandbox', 'allow-scripts');
     iframe.style.display = 'none';
-    iframe.srcdoc = buildShimHtml(text, state.info);
+    var html = buildShimHtml(text, state.info);
+    if (state.sandboxMode === 'blob' && window.URL && URL.createObjectURL) {
+      // Via 等不支持 srcdoc 沙箱时的降级：Blob URL 承载同一份 shim+脚本
+      iframe.src = URL.createObjectURL(new Blob([html], { type: 'text/html' }));
+    } else {
+      iframe.srcdoc = html;
+    }
     document.body.appendChild(iframe);
     state.iframe = iframe;
 
     state.readyPromise = new Promise(function (resolve, reject) {
       var timer = setTimeout(function () {
-        reject(new Error('音源初始化超时（8 秒未收到 inited）'));
-      }, 8000);
+        reject(new Error(state.sandboxReady
+          ? '音源初始化超时（8 秒未收到 inited）'
+          : '音源沙箱无响应（浏览器可能不支持 sandbox/srcdoc，如 Via），已尝试降级仍失败'));
+      }, TRY_TIMEOUT_MS);
       state._readyResolve = function () { clearTimeout(timer); resolve(state.inited); };
       state._readyReject = function (err) { clearTimeout(timer); reject(err); };
     });
@@ -269,10 +302,62 @@
     return state.readyPromise;
   }
 
+  // 探测沙箱可用性：先 srcdoc，失败再 Blob URL；结果缓存，避免每个预设都等超时
+  function probeSandbox() {
+    if (state.sandboxMode) return Promise.resolve(state.sandboxMode);
+    if (state.probePromise) return state.probePromise;
+    var probeScript = "globalThis.lx.send(globalThis.lx.EVENT_NAMES.inited,{sources:{}});";
+    function attempt(mode) {
+      return new Promise(function (resolve) {
+        var iframe = document.createElement('iframe');
+        iframe.setAttribute('sandbox', 'allow-scripts');
+        iframe.style.display = 'none';
+        var done = false;
+        var timer = setTimeout(function () { finish(false); }, 3000);
+        function onMsg(e) {
+          if (e.source === iframe.contentWindow && e.data && e.data.type === 'lx-ready') finish(true);
+        }
+        function finish(ok) {
+          if (done) return;
+          done = true;
+          clearTimeout(timer);
+          window.removeEventListener('message', onMsg);
+          if (iframe.parentNode) iframe.parentNode.removeChild(iframe);
+          resolve(ok);
+        }
+        window.addEventListener('message', onMsg);
+        var html = buildShimHtml(probeScript, {});
+        try {
+          if (mode === 'blob') {
+            iframe.src = URL.createObjectURL(new Blob([html], { type: 'text/html' }));
+          } else {
+            iframe.srcdoc = html;
+          }
+          document.body.appendChild(iframe);
+        } catch (e) { finish(false); }
+      });
+    }
+    state.probePromise = attempt('srcdoc').then(function (ok) {
+      if (ok) { state.sandboxMode = 'srcdoc'; return 'srcdoc'; }
+      return attempt('blob').then(function (ok2) {
+        state.sandboxMode = ok2 ? 'blob' : 'unsupported';
+        if (!ok2) {
+          state.sandboxError = '当前浏览器不支持音源沙箱（sandbox iframe/postMessage），洛雪音源无法运行，播放走原 API。';
+          setLastAttempt(state.sandboxError);
+        }
+        return state.sandboxMode;
+      });
+    });
+    return state.probePromise;
+  }
+
   window.addEventListener('message', function (e) {
     if (!state.iframe || e.source !== state.iframe.contentWindow) return;
     var msg = e.data || {};
-    if (msg.type === 'lx-send') {
+    if (msg.type === 'lx-ready') {
+      state.sandboxReady = true;
+      if (!state.sandboxMode) state.sandboxMode = 'srcdoc';
+    } else if (msg.type === 'lx-send') {
       if (msg.event === 'inited') {
         state.inited = msg.data || {};
         if (state._readyResolve) state._readyResolve();
@@ -291,66 +376,216 @@
   });
 
   function isEnabled() {
-    return cfg().enabled !== false && state.toggle && !!state.scriptText;
+    // 自动导入开启且未手动清除时，即使还没导入也算启用（取链时会顺序尝试预设）
+    return cfg().enabled !== false && state.toggle &&
+      (!!state.scriptText || autoImportEnabled());
   }
 
-  function getMusicUrl(song, quality) {
-    if (!isEnabled() || !song) return Promise.resolve(null);
+  function fetchTextWithTimeout(url, timeoutMs) {
+    var controller = (typeof AbortController !== 'undefined') ? new AbortController() : null;
+    var timer = controller ? setTimeout(function () { controller.abort(); }, timeoutMs) : null;
+    return fetch(url, controller ? { signal: controller.signal } : undefined)
+      .then(function (resp) {
+        if (timer) clearTimeout(timer);
+        if (!resp.ok) throw new Error('下载音源失败：HTTP ' + resp.status);
+        return resp.text();
+      })
+      .catch(function (err) {
+        if (timer) clearTimeout(timer);
+        throw err;
+      });
+  }
+
+  // 导入一个预设并等 inited；成功后记为当前音源并持久化
+  function importPreset(preset) {
+    return fetchTextWithTimeout(preset.url, TRY_TIMEOUT_MS).then(function (text) {
+      state.toggle = true;
+      var p = loadScript(text, preset.name, preset.url);
+      return p.then(function () {
+        persist();
+        refreshStatus();
+        return getStatus();
+      });
+    });
+  }
+
+  // 自动导入：无已导入音源时按 presets 顺序逐个尝试，inited 成功即停
+  function autoImport() {
+    if (!autoImportEnabled() || state.scriptText) return Promise.resolve(null);
+    if (state.autoImportPromise) return state.autoImportPromise;
+    var list = presets().slice(0, maxTry());
+    if (!list.length) return Promise.resolve(null);
+    state.autoImportPromise = probeSandbox().then(function (mode) {
+      if (mode === 'unsupported') return null;
+      var chain = Promise.resolve(null);
+      list.forEach(function (preset, i) {
+        chain = chain.then(function (done) {
+          if (done || state.scriptText && state.inited) return done;
+          setLastAttempt('正在自动导入音源（' + (i + 1) + '/' + list.length + '）：' + preset.name);
+          return importPreset(preset).then(function () {
+            setLastAttempt('已自动导入：' + preset.name);
+            return preset;
+          }).catch(function (err) {
+            setLastAttempt('自动导入失败：' + preset.name + '（' + ((err && err.message) || err) + '），尝试下一个…');
+            teardown();
+            state.scriptText = ''; state.scriptName = ''; state.scriptUrl = ''; state.info = null;
+            return null;
+          });
+        });
+      });
+      return chain.then(function (done) {
+        if (!done) setLastAttempt('自动导入未成功（已试 ' + list.length + ' 个预设），播放走原 API，可在面板手动导入。');
+        refreshStatus();
+        return done;
+      });
+    }).catch(function () { return null; })
+      .then(function (r) { state.autoImportPromise = null; return r; });
+    return state.autoImportPromise;
+  }
+
+  // 用当前已加载音源取一次链；未声明平台/失败/超时都抛错，由上层顺序尝试
+  function callCurrentSource(song, platform, wantQuality) {
+    return Promise.resolve(state.readyPromise).then(function () {
+      var sources = (state.inited && state.inited.sources) || {};
+      var declared = sources[platform];
+      if (state.inited && !declared) throw new Error('音源未声明平台 ' + platform);
+      var finalQuality = downgradeQuality(wantQuality, declared && declared.qualitys);
+      return new Promise(function (resolve, reject) {
+        var id = ++state.seq;
+        var timer = setTimeout(function () {
+          delete state.pending[id];
+          reject(new Error('取链超时（8 秒）'));
+        }, TRY_TIMEOUT_MS);
+        state.pending[id] = { resolve: resolve, reject: reject, timer: timer };
+        state.iframe.contentWindow.postMessage({
+          type: 'lx-call',
+          id: id,
+          action: 'musicUrl',
+          source: platform,
+          quality: finalQuality,
+          musicInfo: buildMusicInfo(song, platform)
+        }, '*');
+      });
+    }).then(function (url) {
+      if (typeof url === 'string' && /^https?:\/\//i.test(url)) return url;
+      throw new Error('音源未返回有效链接');
+    });
+  }
+
+  // 顺序尝试：当前音源 -> presets 顺序（跳过已试）逐个导入取链，最多 maxTry 个；
+  // 成功记为当前；全部失败恢复原音源并返回 null 回退原 API。串行队列防并发。
+  function doGetMusicUrl(song, quality) {
+    if (cfg().enabled === false || !state.toggle || !song) return Promise.resolve(null);
+    // 手动清除后不自动重导：无当前音源且自动导入关闭时直接回退原 API
+    if (!state.scriptText && !autoImportEnabled()) return Promise.resolve(null);
     var platform = mapPlatform(song.source || 'netease');
     if (!platform) return Promise.resolve(null);
     var wantQuality = mapQuality(quality);
+    var original = state.scriptText
+      ? { text: state.scriptText, name: state.scriptName, url: state.scriptUrl }
+      : null;
+    var triedUrls = {};
+    var attempts = 0;
+    var limit = maxTry();
 
-    return Promise.resolve(state.readyPromise)
-      .then(function () {
-        var sources = (state.inited && state.inited.sources) || {};
-        var declared = sources[platform];
-        if (state.inited && !declared) return null; // 音源未声明该平台
-        var finalQuality = downgradeQuality(wantQuality, declared && declared.qualitys);
-        return new Promise(function (resolve, reject) {
-          var id = ++state.seq;
-          var timer = setTimeout(function () {
-            delete state.pending[id];
-            reject(new Error('洛雪音源取链超时'));
-          }, 10000);
-          state.pending[id] = { resolve: resolve, reject: reject, timer: timer };
-          state.iframe.contentWindow.postMessage({
-            type: 'lx-call',
-            id: id,
-            action: 'musicUrl',
-            source: platform,
-            quality: finalQuality,
-            musicInfo: buildMusicInfo(song, platform)
-          }, '*');
+    function restoreOriginal() {
+      if (original && state.scriptUrl !== original.url) {
+        loadScript(original.text, original.name, original.url);
+        persist();
+        refreshStatus();
+      }
+    }
+
+    return probeSandbox().then(function (mode) {
+      if (mode === 'unsupported') return null;
+      // 等正在进行的自动导入结束，避免重复导入
+      return state.autoImportPromise || null;
+    }).then(function () {
+      var steps = [];
+      if (state.scriptText) steps.push(null); // null = 先试当前音源
+      presets().forEach(function (p) { steps.push(p); });
+      var chain = Promise.resolve(null);
+      steps.forEach(function (preset) {
+        chain = chain.then(function (found) {
+          if (found || attempts >= limit) return found;
+          if (preset && triedUrls[preset.url]) return found;
+          if (!preset && !state.scriptText) return found;
+          if (!preset && state.scriptUrl) triedUrls[state.scriptUrl] = true;
+          if (preset) triedUrls[preset.url] = true;
+          attempts++;
+          var label = preset ? preset.name : (state.scriptName || (state.info && state.info.name) || '当前音源');
+          setLastAttempt('正在尝试音源（' + attempts + '/' + limit + '）：' + label);
+          var prepare = preset ? importPreset(preset) : Promise.resolve(null);
+          return prepare.then(function () {
+            return callCurrentSource(song, platform, wantQuality);
+          }).then(function (url) {
+            setLastAttempt('取链成功：' + label);
+            persist();
+            refreshStatus();
+            return url;
+          }).catch(function (err) {
+            setLastAttempt('音源失败：' + label + '（' + ((err && err.message) || err) + '）' +
+              (attempts < limit ? '，尝试下一个…' : ''));
+            return null;
+          });
         });
-      })
-      .then(function (url) {
-        return (typeof url === 'string' && /^https?:\/\//i.test(url)) ? url : null;
-      })
-      .catch(function (err) {
-        console.warn('[SolaraLx] 取链失败，回退原 API:', err && err.message);
-        return null;
       });
+      return chain.then(function (found) {
+        if (!found) {
+          if (attempts) setLastAttempt('已顺序尝试 ' + attempts + ' 个音源均失败，播放走原 API。');
+          restoreOriginal();
+        }
+        refreshStatus();
+        return found;
+      });
+    }).catch(function (err) {
+      console.warn('[SolaraLx] 顺序尝试异常，回退原 API:', err && err.message);
+      restoreOriginal();
+      return null;
+    });
+  }
+
+  function getMusicUrl(song, quality) {
+    var run = state.queue.then(function () { return doGetMusicUrl(song, quality); });
+    state.queue = run.then(function () {}, function () {});
+    return run;
+  }
+
+  function markManualImport() {
+    state.cleared = false;
+    try { localStorage.removeItem(CLEARED_KEY); } catch (e) {}
   }
 
   function importFromText(text, name) {
     if (!text || !String(text).trim()) return Promise.reject(new Error('脚本内容为空'));
+    markManualImport();
     state.toggle = true;
-    var p = loadScript(String(text), name || '', '');
-    persist();
-    refreshStatus();
-    return p.then(function () { refreshStatus(); return getStatus(); });
+    return probeSandbox().then(function (mode) {
+      if (mode === 'unsupported') throw new Error(state.sandboxError);
+      var p = loadScript(String(text), name || '', '');
+      return p.then(function () {
+        persist();
+        setLastAttempt('已手动导入：' + (name || '本地音源'));
+        refreshStatus();
+        return getStatus();
+      });
+    });
   }
 
   function importFromUrl(url) {
-    return fetch(url).then(function (resp) {
-      if (!resp.ok) throw new Error('下载音源失败：HTTP ' + resp.status);
-      return resp.text();
+    markManualImport();
+    return probeSandbox().then(function (mode) {
+      if (mode === 'unsupported') throw new Error(state.sandboxError);
+      return fetchTextWithTimeout(url, TRY_TIMEOUT_MS);
     }).then(function (text) {
       state.toggle = true;
       var p = loadScript(text, '', url);
-      persist();
-      refreshStatus();
-      return p.then(function () { refreshStatus(); return getStatus(); });
+      return p.then(function () {
+        persist();
+        setLastAttempt('已手动导入：' + url);
+        refreshStatus();
+        return getStatus();
+      });
     });
   }
 
@@ -360,7 +595,10 @@
     state.scriptName = '';
     state.scriptUrl = '';
     state.info = null;
+    state.cleared = true; // 手动清除后不再自动导入，直到手动导入或面板重新开启
+    try { localStorage.setItem(CLEARED_KEY, '1'); } catch (e) {}
     persist();
+    setLastAttempt('已清除音源，自动导入已暂停（面板可重新开启）。');
     refreshStatus();
   }
 
@@ -375,7 +613,13 @@
       version: (state.info && state.info.version) || '',
       url: state.scriptUrl,
       platforms: Object.keys(sources),
-      preferLx: cfg().preferLx !== false
+      preferLx: cfg().preferLx !== false,
+      autoImport: autoImportEnabled(),
+      cleared: state.cleared,
+      maxTry: maxTry(),
+      lastAttempt: state.lastAttempt,
+      sandboxMode: state.sandboxMode,
+      sandboxError: state.sandboxError
     };
   }
 
@@ -394,16 +638,21 @@
         '，支持平台：' + (s.platforms.join(' / ') || '未声明') +
         (s.toggle ? '' : '（已停用）');
     }
+    if (s.sandboxError) ui.status.textContent += ' ' + s.sandboxError;
+    if (s.lastAttempt) ui.status.textContent += ' 最近尝试：' + s.lastAttempt;
     if (ui.toggle) ui.toggle.checked = s.toggle;
+    if (ui.autoToggle) ui.autoToggle.checked = s.autoImport;
   }
 
   function buildUi() {
     if (cfg().enabled === false || ui.button) return;
     var style = document.createElement('style');
     style.textContent =
-      '.solara-lx-btn{position:fixed;right:14px;bottom:86px;z-index:9998;padding:8px 14px;border-radius:999px;' +
-      'border:1px solid rgba(128,128,128,.4);background:rgba(30,30,34,.85);color:#fff;font-size:13px;cursor:pointer;backdrop-filter:blur(6px)}' +
-      '.solara-lx-mask{position:fixed;inset:0;z-index:9999;background:rgba(0,0,0,.5);display:none;align-items:center;justify-content:center;padding:16px}' +
+      '.solara-lx-btn{position:fixed!important;right:14px;bottom:96px;z-index:2147483000!important;padding:9px 16px;border-radius:999px;' +
+      'border:1px solid rgba(255,255,255,.45);background:rgba(30,30,34,.92);color:#fff;font-size:14px;line-height:1.2;cursor:pointer;' +
+      'box-shadow:0 4px 16px rgba(0,0,0,.45);-webkit-tap-highlight-color:transparent}' +
+      '@media (max-width:820px){.solara-lx-btn{right:12px;bottom:calc(168px + env(safe-area-inset-bottom,0px));padding:10px 18px;font-size:15px}}' +
+      '.solara-lx-mask{position:fixed;inset:0;z-index:2147483001;background:rgba(0,0,0,.5);display:none;align-items:center;justify-content:center;padding:16px}' +
       '.solara-lx-mask.open{display:flex}' +
       '.solara-lx-panel{width:100%;max-width:420px;max-height:86vh;overflow:auto;border-radius:14px;padding:18px;' +
       'background:#fff;color:#222;font-size:14px;line-height:1.6;box-shadow:0 12px 40px rgba(0,0,0,.35)}' +
@@ -435,6 +684,7 @@
       '<h3>洛雪音源</h3>' +
       '<div class="solara-lx-status"></div>' +
       '<div class="solara-lx-row"><label><input type="checkbox" class="solara-lx-toggle"> 启用洛雪音源取链（失败自动回退原 API）</label></div>' +
+      '<div class="solara-lx-row"><label><input type="checkbox" class="solara-lx-auto"> 自动导入并按顺序尝试预设音源（最多 ' + maxTry() + ' 个）</label></div>' +
       '<div>预设一键导入</div>' +
       '<select class="solara-lx-preset">' + options + '</select>' +
       '<div class="solara-lx-row"><button class="primary solara-lx-import-preset">导入所选预设</button></div>' +
@@ -451,6 +701,7 @@
     ui.mask = mask;
     ui.status = mask.querySelector('.solara-lx-status');
     ui.toggle = mask.querySelector('.solara-lx-toggle');
+    ui.autoToggle = mask.querySelector('.solara-lx-auto');
 
     function busy(promise) {
       ui.status.textContent = '正在导入并初始化音源…';
@@ -467,6 +718,18 @@
     ui.toggle.addEventListener('change', function () {
       state.toggle = ui.toggle.checked;
       persist();
+      refreshStatus();
+    });
+    ui.autoToggle.addEventListener('change', function () {
+      if (ui.autoToggle.checked) {
+        markManualImport(); // 重新开启自动导入 = 清除手动清除标记
+        setLastAttempt('自动导入已开启。');
+        if (!state.scriptText) autoImport();
+      } else {
+        state.cleared = true;
+        try { localStorage.setItem(CLEARED_KEY, '1'); } catch (e) {}
+        setLastAttempt('自动导入已暂停。');
+      }
       refreshStatus();
     });
     mask.querySelector('.solara-lx-import-preset').addEventListener('click', function () {
@@ -490,6 +753,7 @@
 
   function restore() {
     try {
+      state.cleared = localStorage.getItem(CLEARED_KEY) === '1';
       var raw = localStorage.getItem(STORAGE_KEY);
       if (!raw) return;
       var saved = JSON.parse(raw);
@@ -504,6 +768,14 @@
     buildUi();
     restore();
     refreshStatus();
+    if (!state.scriptText) autoImport();
+    // 兜底：个别浏览器/页面重渲染可能移除注入按钮，定期检查并补回
+    setInterval(function () {
+      if (cfg().enabled !== false && ui.button && !ui.button.parentNode && document.body) {
+        document.body.appendChild(ui.button);
+        refreshStatus();
+      }
+    }, 3000);
   }
   if (document.readyState === 'loading') {
     document.addEventListener('DOMContentLoaded', init);
@@ -517,6 +789,7 @@
     importFromUrl: importFromUrl,
     importFromText: importFromText,
     clear: clear,
+    autoImport: autoImport,
     getStatus: getStatus,
     // 供本地测试
     _test: {
