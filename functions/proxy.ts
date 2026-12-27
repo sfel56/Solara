@@ -159,6 +159,28 @@ async function searchTencent(keyword: string, count: number, page: number): Prom
   const data = await fetchJson(url, { headers: { "User-Agent": DESKTOP_UA, "Referer": "https://y.qq.com/" } });
   const list = (data && data.req && data.req.data && data.req.data.body &&
     data.req.data.body.song && data.req.data.body.song.list) || [];
+  if (!list.length && page <= 1) {
+    // 主搜索接口常被风控返回空列表，退到 smartbox 联想接口（结果较少但可用）
+    const boxUrl = "https://c.y.qq.com/splcloud/fcgi-bin/smartbox_new.fcg?format=json&key=" +
+      encodeURIComponent(keyword);
+    const box = await fetchJson(boxUrl, { headers: { "User-Agent": DESKTOP_UA, "Referer": "https://y.qq.com/" } });
+    const items = (box && box.data && box.data.song && box.data.song.itemlist) || [];
+    return items.slice(0, count).map((song: any) => ({
+      id: song.mid,
+      name: song.name,
+      artist: song.singer || "",
+      album: "",
+      pic_id: "",
+      url_id: song.mid,
+      lyric_id: song.mid,
+      source: "tencent",
+      songmid: song.mid,
+      songId: song.id,
+      albumId: "",
+      img: "",
+      duration: 0,
+    }));
+  }
   return list.map((song: any) => {
     const albumMid = (song.album && song.album.mid) || "";
     const img = albumMid ? "https://y.gtimg.cn/music/photo_new/T002R300x300M000" + albumMid + ".jpg" : "";
