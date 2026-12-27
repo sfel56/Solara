@@ -906,10 +906,15 @@ async function resolveSongAudioData(song, quality) {
     const lxCfg = (window.SOLARA_CONFIG && window.SOLARA_CONFIG.lx) || {};
     if (lxCfg.preferLx !== false && window.SolaraLx && window.SolaraLx.isEnabled()) {
         try {
+            // 洛雪层会按顺序尝试多个预设音源（单个 8 秒、最多 maxTry 个），
+            // 总超时放宽到 75 秒；超过 3 秒还没取到链时给进度提示，避免以为卡死
+            const progressTimer = setTimeout(() => {
+                try { showNotification('正在按顺序尝试洛雪音源取链，请稍候…'); } catch (e) {}
+            }, 3000);
             const lxUrl = await Promise.race([
                 window.SolaraLx.getMusicUrl(song, quality),
-                new Promise(resolve => setTimeout(() => resolve(null), 10000))
-            ]);
+                new Promise(resolve => setTimeout(() => resolve(null), 75000))
+            ]).finally(() => clearTimeout(progressTimer));
             if (lxUrl) {
                 debugLog(`洛雪音源取链成功: ${lxUrl}`);
                 return { url: lxUrl };
