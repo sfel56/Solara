@@ -180,7 +180,11 @@ body.mobile-view .mobile-turntable {
 }
 
 body.mobile-view .mobile-turntable__platter {
-    width: min(78vw, 320px);
+    width: 78vw;
+    height: 78vw;
+    max-width: 320px;
+    max-height: 320px;
+    flex: 0 0 auto;
     aspect-ratio: 1 / 1;
     border-radius: 50%;
     background: radial-gradient(circle at 48% 50%, #1a1d25 0%, #05070c 65%, #000 100%);
@@ -212,6 +216,7 @@ body.mobile-view .album-cover {
     top: 50%;
     left: 50%;
     width: 58%;
+    height: 58%;
     aspect-ratio: 1 / 1;
     transform: translate(-50%, -50%);
     border-radius: 50%;
